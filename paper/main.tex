@@ -1,0 +1,447 @@
+\pdfoutput=1
+\documentclass[10pt,twocolumn]{article}
+
+% --- Standard ICML / ML Conference Two-Column Styling (Zero Custom .sty Dependencies) ---
+\usepackage[letterpaper,top=0.85in,bottom=0.85in,left=0.68in,right=0.68in,columnsep=0.25in]{geometry}
+\usepackage{times}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsfonts,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[round,authoryear]{natbib}
+\usepackage{titlesec}
+\usepackage{caption}
+\usepackage{hyperref}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!55!black,
+  citecolor=blue!55!black,
+  urlcolor=blue!65!black
+}
+
+\captionsetup{font=small,labelfont=bf}
+\titleformat{\section}{\large\bfseries}{\thesection.}{0.5em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection.}{0.5em}{}
+\titleformat{\subsubsection}{\normalsize\itshape}{\thesubsubsection.}{0.5em}{}
+\titlespacing*{\section}{0pt}{10pt plus 2pt minus 2pt}{4pt plus 1pt}
+\titlespacing*{\subsection}{0pt}{8pt plus 2pt minus 1pt}{3pt plus 1pt}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{remark}{Remark}
+
+\newcommand{\TFcol}{\mathrm{TF}_{\text{col}}}
+\newcommand{\TFrow}{\mathrm{TF}_{\text{row}}}
+\newcommand{\TFicl}{\mathrm{TF}_{\text{icl}}}
+
+\begin{document}
+
+% --- Conference-Style Full-Width Title Block ---
+\twocolumn[
+\begin{center}
+  \rule{\textwidth}{1.5pt}\\[0.55em]
+  {\LARGE\bfseries Prune, Slice, and Augment: Overcoming Column Bottlenecks,\\
+  Quadratic Retrieval, and Smooth-Feature Blindness in TabICLv2\par}
+  \rule{\textwidth}{0.75pt}\\[1.0em]
+  {\large\bfseries Favian Adrian}\\[0.25em]
+  {\normalsize Independent Research \quad $\cdot$ \quad Code: \texttt{tabiclv2-efficiency}}\\[0.9em]
+\end{center}
+
+\begin{quote}
+\small
+\textbf{Abstract.}
+Tabular foundation models (TFMs) such as \textbf{TabICLv2} achieve state-of-the-art zero-shot tabular classification through three sequential Transformer stages---column embedding ($\TFcol$), row interaction ($\TFrow$), and in-context learning ($\TFicl$)---with total complexity $\mathcal{O}(N^2 + (N+Q)m^2)$ for $N$ training rows, $Q$ queries, and $m$ features. While recent acceleration work (Localized TabICLv2) subsamples rows via static cosine $k$-NN over cached $\TFrow$ embeddings, our structural audit of the official 27.55M-parameter TabICLv2 checkpoint exposes three deeper bottlenecks: (i) severe parameter asymmetry where $\TFcol$ (3.2\%) and $\TFrow$ (1.4\%) irreversibly compress all $m$ features into four CLS tokens (512 dims), creating distractor dilution and $\mathcal{O}(nm^2)$ compute blowup; (ii) $\mathcal{O}(Qk^2)$ self-attention overhead in representation-sliced localization; and (iii) smooth scalar projection bias relative to axis-aligned tree splits. We address both axes of complexity and the accuracy ceiling without pretraining from scratch:
+(1) \textbf{DualPruned-TabICLv2} prunes distractor columns in $\sim$100\,ms before $\TFcol\!\to\!\TFrow$ via 1D nonlinear empirical-quantile $\mathrm{PLE}\text{-}\eta^2$ plus shallow interaction-tree gain ($\mathcal{O}(nm^2)\!\to\!\mathcal{O}(nm'^2)$), \emph{strictly Pareto-dominating TabICLv2 Full across all five axes}: ROC-AUC (\textbf{0.9430} vs.\ 0.9388), Log-Loss (\textbf{0.2178} vs.\ 0.2252), Macro-F1 (\textbf{0.8808} vs.\ 0.8752), \textbf{1.28$\times$ faster} \texttt{fit()}, and \textbf{1.41$\times$ faster} \texttt{predict()};
+(2) \textbf{AdaTabICL} distills a \textbf{512-parameter} diagonal gate from frozen 12-layer QASSMax attention in $\sim$2\,s and introduces \textbf{Localized KV-Slicing} ($\mathcal{O}(Qk)$ query-only cross-attention), achieving \textbf{3.64$\times$ lower single-query latency} than Localized TabICLv2 (16.1 vs.\ 58.8\,ms P50 at $N\!=\!5000$) and \textbf{99.4\%} of Full AUC on 3\% fraud using 4.3\% of rows, while explaining a critical \emph{prior-magnitude inversion} (0.219 AUC) when forcing class-balancing into frozen global KV caches; and
+(3) \textbf{TabICL-PLR} adds zero-initialized Periodic Fourier + Empirical Quantile PLE modules, surpassing TabICLv2 Full in dual-stream inference (\textbf{0.9394} AUC, \textbf{0.2243} Log-Loss) and reducing unseen synthetic SCM meta-loss by \textbf{$-5.3\%$ relative CE} with only +147K parameters (0.5\% of the backbone).
+\end{quote}
+\vspace{0.8em}
+]
+
+%======================================================================
+\section{Introduction}
+\label{sec:intro}
+%======================================================================
+
+Prior-data fitted networks (PFNs) have shifted tabular machine learning from per-dataset gradient optimization toward single-forward-pass in-context learning (ICL). Building on TabPFN~\citep{hollmann2025tabpfn} and TabICL~\citep{qu2025tabicl}, \textbf{TabICLv2}~\citep{qu2026tabiclv2} combines repeated circular feature grouping, target-aware column embeddings, Query-Aware Scalable Softmax (QASSMax), a high-diversity synthetic Structural Causal Model (SCM) generator, and Muon optimization to surpass tuned gradient-boosted decision trees (GBDTs) and RealTabPFN-2.5 zero-shot on TabArena and TALENT.
+
+However, inspecting TabICLv2's actual inference mechanics and checkpoint architecture reveals three under-explored bottlenecks that limit both efficiency and predictive accuracy:
+
+\begin{enumerate}
+    \item \textbf{Asymmetric column compression ($\mathcal{O}(nm^2)$).} Auditing the official checkpoint (\texttt{tabicl-classifier-v2-20260212.ckpt}, 27.55M parameters) shows that \textbf{95.4\%} of parameters lie in Stage~3 ($\TFicl$, 26.28M), while Stage~1 ($\TFcol$, 0.88M, 3.2\%) and Stage~2 ($\TFrow$, 0.40M, 1.4\%) compress all $m$ features into four CLS tokens (512 dims) with no return path. On wide tables with distractor columns, $\TFrow$ incurs quadratic $\mathcal{O}(nm^2)$ cost while compressing noise directly into the 512-dim bottleneck.
+    \item \textbf{Quadratic localization overhead ($\mathcal{O}(Qk^2)$).} Localized TabICLv2~\citep{guta2026localized} mitigates row scaling via static cosine $k$-NN over cached $\TFrow$ embeddings. Yet isotropic cosine weights noisy and informative CLS dimensions equally, starves rare minority classes, and reruns 12 layers of $\mathcal{O}(k^2)$ self-attention per query---running \textbf{2.7$\times$ slower} than TabICLv2's built-in full KV cache on single queries at $N\!=\!5000, k\!=\!128$ (58.8 vs.\ 21.5\,ms P50).
+    \item \textbf{Smooth numerical bias vs.\ sharp splits.} Embedding scalars via a single linear projection over cyclically grouped columns $(h + 2^j)\bmod m$ leaves TabICLv2 weaker than CatBoost~\citep{prokhorenkova2018catboost} on clustered, high-frequency, or sharp axis-aligned tabular boundaries.
+\end{enumerate}
+
+\paragraph{Contributions.} Without pretraining TabICLv2 from scratch, we make four concrete contributions:
+\begin{itemize}
+    \item \textbf{Column-Axis Pareto Dominance (\texttt{DualPruned-TabICLv2}):} Combining 1D nonlinear empirical-quantile $\mathrm{PLE}\text{-}\eta^2$~\citep{gorishniy2022embeddings} with randomized shallow interaction-tree saliency~\citep{geurts2006extratrees} in $\sim$100\,ms cuts $\TFrow$ from $\mathcal{O}(nm^2)$ to $\mathcal{O}(nm'^2)$ and strictly beats TabICLv2 Full across ROC-AUC, Log-Loss, Macro-F1, \texttt{fit()}, and \texttt{predict()} simultaneously. We also document a key negative result explaining why native unsupervised $\TFrow$ CLS-attention self-pruning suffers attention-sink collapse~\citep{xiao2024attentionsinks} on correlated distractors.
+    \item \textbf{Row-Axis Acceleration (\texttt{AdaTabICL}):} We catch a subtle label-leakage pitfall in \texttt{kv\_cache="repr"}, introduce a forward-only \textbf{512-parameter attention-distilled diagonal gate}, propose \textbf{Localized KV-Slicing} ($\mathcal{O}(Qk)$ query-only cross-attention, 3.64$\times$ faster than Localized TabICLv2), and show that entropy-gated \textbf{Dynamic-$k$} + class-balanced \texttt{repr\_slice} Pareto-dominates Localized TabICLv2 (1.62$\times$ faster and +0.020 AUC on 3\% fraud).
+    \item \textbf{Mechanistic Prior-Magnitude Discovery:} We explain why forced class-balancing improves \texttt{repr\_slice} (+0.030 AUC) yet catastrophically inverts \texttt{kv\_slice} (0.219 AUC) under severe class imbalance, yielding clear serving rules.
+    \item \textbf{Architectural PLR Upgrade (\texttt{TabICL-PLR}):} We design a zero-initialized universal architecture (+147K params = 0.5\% backbone) reducing unseen synthetic SCM cross-entropy by $-5.3\%$ in 150 CPU meta-steps, plus a two-stage Dual-Stream \texttt{TabICL-PLR} that eliminates residual lazy-shortcut collapse and outperforms TabICLv2 Full on AUC and Log-Loss.
+\end{itemize}
+
+%======================================================================
+\section{Related Work}
+\label{sec:related}
+%======================================================================
+
+\paragraph{Tabular Foundation Models.}
+TabPFN and TabPFNv2~\citep{hollmann2025tabpfn} pioneered synthetic-prior in-context learning using cell-centric alternating row/column attention, achieving strong small-to-medium data accuracy at quadratic cell cost. TabICL~\citep{qu2025tabicl} and TabICLv2~\citep{qu2026tabiclv2} decouple column embedding, row interaction, and row-level ICL with QASSMax~\citep{liu2025ssmax} and Muon optimization, scaling to million-row regimes.
+
+\paragraph{Scaling and Localization for Tabular ICL.}
+Localized TabICLv2~\citep{guta2026localized} reduces Stage-3 cost by retrieving static cosine $k$-NN contexts over Stage-2 embeddings and optionally fine-tuning Stages 2--3. Our work differs in four ways: (i) we also attack the $\mathcal{O}(nm^2)$ \emph{column} axis via dual-saliency pruning; (ii) we replace isotropic cosine with a 512-parameter forward-only attention-distilled metric; (iii) we introduce $\mathcal{O}(Qk)$ Localized KV-Slicing avoiding $\mathcal{O}(Qk^2)$ self-attention recomputation; and (iv) we uncover and resolve prior-magnitude inversion on imbalanced KV caches. Our anchor-token ablations also connect to Heavy-Hitter Oracle (H2O) KV compression in LLMs~\citep{zhang2023h2o}.
+
+\paragraph{Numerical Embeddings and Tabular Deep Learning.}
+\citet{gorishniy2022embeddings} showed that Periodic Fourier (PLR) and Piecewise-Linear (PLE) numerical embeddings close the gap between neural networks and GBDTs~\citep{chen2016xgboost,ke2017lightgbm,prokhorenkova2018catboost}. DCN-v2~\citep{wang2021dcnv2} captures explicit multiplicative feature interactions ($x_i x_j$). We bring both mechanisms into TabICLv2 via zero-initialized residual architectures preserving exact step-0 equivalence.
+
+%======================================================================
+\section{Architectural Audit of TabICLv2}
+\label{sec:audit}
+%======================================================================
+
+Given a table $X = [X_{\text{train}}; X_{\text{test}}] \in \mathbb{R}^{(N+Q)\times m}$ and labels $y_{\text{train}} \in \{0,\dots,C-1\}^N$, TabICLv2 executes three stages (exact parameter breakdown of \texttt{tabicl-classifier-v2-20260212.ckpt} in Table~\ref{tab:audit}):
+\begin{enumerate}
+    \item \textbf{$\TFcol$ (3.2\% params):} Groups columns cyclically via $(h+2^j)\bmod m$ ($j\in\{0,1,2\}$), projects linearly to $d=128$, adds $E_y^{\text{col}}(y_{\text{train}})$ on training rows, and runs 3 ISAB blocks ($I=128$ inducing points) with QASSMax in $\mathcal{O}((N+Q)mI)$.
+    \item \textbf{$\TFrow$ (1.4\% params):} Prepends $c=4$ learnable CLS tokens and runs 3 RoPE blocks across columns in $\mathcal{O}((N+Q)m^2)$, concatenating the 4 CLS tokens into $R \in \mathbb{R}^{(N+Q)\times 512}$.
+    \item \textbf{$\TFicl$ (95.4\% params):} Adds $E_y^{\text{icl}}(y_{\text{train}})$ to $R_{\text{train}}$, runs 12 QASSMax blocks where all rows attend strictly to the first $N$ training positions, and decodes only layer~12.
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\caption{Parameter and complexity audit of the official TabICLv2 checkpoint (\texttt{tabicl-classifier-v2-20260212.ckpt}). Only 4.6\% of parameters handle all column and row feature compression.}
+\label{tab:audit}
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Stage / Module} & \textbf{Params} & \textbf{Share} & \textbf{Complexity} \\
+\midrule
+$\TFcol$ (\texttt{col\_embedder}) & 877,680 & 3.2\% & $\mathcal{O}((N+Q)mI)$ \\
+$\TFrow$ (\texttt{row\_interactor}) & 398,216 & 1.4\% & $\mathcal{O}((N+Q)m^2)$ \\
+$\TFicl$ (\texttt{icl\_predictor}) & 26,276,362 & 95.4\% & $\mathcal{O}(N^2 + QN)$ \\
+\midrule
+\textbf{Total} & \textbf{27,552,258} & \textbf{100\%} & $\mathcal{O}(N^2+(N+Q)m^2)$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{remark}[Raw vs.\ Label-Baked Cache Pitfall]
+In \texttt{tabicl==2.2.1}, \texttt{forward\_with\_cache(cache\_mode="repr")} invokes \texttt{prepare\_repr\_cache}, baking $E_y^{\text{icl}}(y_{\text{train}})$ into \texttt{cache.row\_repr}. Computing cosine similarity between unlabeled $R_{\text{test}}$ and label-baked $R_{\text{train}} + E_y^{\text{icl}}(y_{\text{train}})$ systematically biases neighbor retrieval. Our \texttt{TabICLCachedEngine} strictly separates raw representations $R_{\text{train}}^{\text{raw}}$ (for retrieval) from labeled $R_{\text{train}}^{\text{lbl}}$ and 12-layer KV caches, matching \texttt{TabICLClassifier(kv\_cache="kv")} to $\max|p - p_{\text{ref}}| = 1.19 \times 10^{-7}$.
+\end{remark}
+
+%======================================================================
+\section{Methodology}
+\label{sec:method}
+%======================================================================
+
+\subsection{Column-Axis Pruning: DualPruned-TabICLv2}
+\label{sec:dualprune}
+
+\paragraph{Why Distractor Columns Hurt TabICLv2.}
+In TabICLv2, distractor features inflict dual damage inside Stages~1--2: (i) $\TFrow$ applies 3 RoPE self-attention blocks over all $m+4$ column tokens per row in $\mathcal{O}((N+Q)m^2)$; and (ii) $\TFcol$ mixes features via circular grouping $(h+2^j)\bmod m$ before $\TFrow$ (1.4\% of parameters) irreversibly pools all $m$ columns into four 128-dim CLS tokens ($512$ dims). Correlated noise blocks act as target-blind \emph{attention sinks}~\citep{xiao2024attentionsinks}, stealing CLS capacity from true signal columns and degrading downstream $\TFicl$. Designing a fast pre-pruner for tabular foundation models faces three simultaneous pitfalls: univariate filters (e.g., correlation or mutual information) miss pure 2D+ interactions such as symmetric XOR ($x_0 x_1$) whose 1D marginals are zero; greedy tree/Boruta filters~\citep{kursa2010boruta} often drop one partner of a symmetric XOR when depth-1 split gain is zero; and unsupervised native $\TFrow$ CLS-attention collapses onto correlated distractors (Section~\ref{sec:ablation}).
+
+\paragraph{Dual-Saliency Scoring.}
+We propose \textbf{DualPruned-TabICLv2} (Algorithm~\ref{alg:dualprune}), a target-aware, leak-free column pruner executing in $\sim$100\,ms strictly on $(X_{\text{train}}, y_{\text{train}})$ without modifying any TabICLv2 weights. After temporarily imputing missing entries with training column medians (solely for scoring) and removing constant columns ($\sigma_h < 10^{-7}$, leaving alive index set $\mathcal{A}$ with $H_a = |\mathcal{A}|$), we compute two complementary saliency views:
+
+\begin{enumerate}
+    \item \textbf{Zero-Training 1D Nonlinear Basis ($\mathrm{PLE}\text{-}\eta^2$):} Building on Piecewise-Linear (PLE) and Periodic Fourier (PLR) numerical embeddings~\citep{gorishniy2022embeddings}, we map each training scalar $x_{t,h}$ into a $d_{\text{raw}}=B+2K_f+1=29$-dimensional nonlinear basis strictly from $X_{\text{train}}$. Using $B=12$ empirical quantile knots $b_{h,0}\le\dots\le b_{h,B}$ over $q\in[0.02, 0.98]$ and clipped $z$-scores $\tilde{x}_{t,h}=\mathrm{clip}((x_{t,h}-\mu_h)/\sigma_h,-5,5)$ with $K_f=8$ log-spaced frequencies $\omega_f\in[0.2, 4.0]$:
+    \begin{equation}
+        e^{\text{PLE}}_{t,h,j} = \mathbb{I}[b_{h,j+1}-b_{h,j}>10^{-5}]\,\mathrm{clip}\!\left(\frac{x_{t,h}-b_{h,j}}{\max(b_{h,j+1}-b_{h,j},10^{-4})},0,1\right),
+    \end{equation}
+    \begin{equation}
+        u_{t,h} = \big[\,e^{\text{PLE}}_{t,h},\; \sin(2\pi\omega\tilde{x}_{t,h}),\; \cos(2\pi\omega\tilde{x}_{t,h}),\; \mathbb{I}[\mathrm{NaN}(x_{t,h})]\,\big] \in \mathbb{R}^{29}.
+    \end{equation}
+    Active-bin masking zeros collapsed intervals on discrete columns. We then evaluate exact multi-class ANOVA between-class variance explained ($\eta^2$) on every coordinate $r\in\{1,\dots,29\}$ and aggregate the top-3 strongest basis modes:
+    \begin{equation}
+        \eta^2_{h,r} = \frac{\sum_{c=0}^{C-1}\pi_c\big(\mu^{(c)}_{h,r}-\mu_{h,r}\big)^2}{\mathrm{Var}(u_{\cdot,h,r})+\epsilon}, \qquad
+        s^{\text{PLE}}_h = \frac{1}{3}\sum_{r\in\text{top3}}\eta^2_{h,r}.
+    \end{equation}
+    Taking the top-3 mean rather than averaging all 29 basis dims prevents localized step thresholds or periodic peaks (which activate only 2--4 bins) from being diluted by flat intervals. This catches linear, quadratic ($x^2$), periodic ($\sin x$), multimodal, and missingness signals in $<20$\,ms with zero training.
+    \item \textbf{Randomized Interaction-Aware Tree Gain ($s^{\text{tree}}_h$):} To recover pure 2D+ synergies invisible to 1D marginals, we fit a shallow Extremely Randomized Trees (ExtraTrees) forest~\citep{geurts2006extratrees} (120 trees, \texttt{max\_depth}=10, \texttt{min\_samples\_leaf}=4, \texttt{max\_features}=$\sqrt{m}$, $\sim$80\,ms) on $(X_{\text{train}}, y_{\text{train}})$ and read its mean impurity-decrease importance $s^{\text{tree}}_h$. Crucially, unlike greedy trees that stall at depth~1 when marginal gain on symmetric XOR ($x_0 x_1$) is zero, ExtraTrees samples cut-points uniformly at random at depth~1 and immediately unlocks the large conditional gain on the partner feature at depth~2---preserving \emph{both} XOR features cleanly without Boruta's shadow-copy overhead.
+\end{enumerate}
+
+\paragraph{Scale-Free Fusion, Contrast-Adaptive Thresholding, and Leak-Free Integration.}
+Both score vectors are normalized onto the probability simplex over alive columns ($\tilde{s}^{\text{PLE}}, \tilde{s}^{\text{tree}} \in \Delta^{H_a}$) to remove scale mismatch, then fused as $s = 0.35\,\tilde{s}^{\text{PLE}} + 0.65\,\tilde{s}^{\text{tree}}$ (weighting ExtraTrees higher because it captures both 1D splits and 2D+ interactions, while $\mathrm{PLE}\text{-}\eta^2$ protects smooth/periodic and rare-class marginals). Let $u = 1/H_a$ denote uniform importance and define the peak-to-median \emph{contrast ratio} $\kappa = \max_{h\in\mathcal{A}} s_h / \mathrm{median}_{h\in\mathcal{A}} s_h$:
+\begin{itemize}
+    \item \textbf{Sparse / noisy tables ($\kappa > 3.5$):} Distractor columns pull the median near zero while informative features spike above $u$; setting $\tau = 0.55u$ aggressively eliminates distractors (e.g., $40\!\to\!6$ on \texttt{noisy\_subspace}, cutting $\TFrow$ compute 44$\times$).
+    \item \textbf{Dense-signal tables ($\kappa \le 3.5$):} Importance spreads evenly across many active columns (e.g., pixel grids in UCI Digits); relaxing to $\tau = 0.30u$ preserves weak-but-useful features ($46/64$ kept, zero AUC loss).
+\end{itemize}
+A safety floor $m_{\min}=6$ prevents degenerate over-pruning on tiny tables. Crucially, the temporary median imputation is discarded after scoring: the frozen column index set $\mathcal{S}$ ($m'=|\mathcal{S}|\le m$) learned in \texttt{fit()} simply slices raw inputs $X_{\text{train}}[:,\mathcal{S}]$ and $X_{\text{test}}[:,\mathcal{S}]$ (retaining native \texttt{NaN}s) before entering frozen TabICLv2 (\texttt{kv\_cache="kv"}), cutting Stage-1 from $\mathcal{O}(nm)$ to $\mathcal{O}(nm')$ and Stage-2 from $\mathcal{O}(nm^2)$ to $\mathcal{O}(nm'^2)$ with zero test leakage.
+
+\begin{algorithm}[t]
+\caption{Dual-Saliency Column Pruning (\texttt{DualPruned-TabICLv2})}
+\label{alg:dualprune}
+\small
+\begin{algorithmic}[1]
+\Require Training table $(X_{\text{train}}, y_{\text{train}})$ with $m$ columns; floor $m_{\min}=6$.
+\State Copy $X_{\text{train}}$ and impute \texttt{NaN}s with training column medians (for scoring only).
+\State Drop constant columns ($\sigma_h < 10^{-7}$); let $\mathcal{A}$ be alive indices ($H_a = |\mathcal{A}|$).
+\State Compute 1D nonlinear $\mathrm{PLE}\text{-}\eta^2$ scores $s^{\text{PLE}}$ via Eqs.~(1)--(3) on $(X_{\text{train}}, y_{\text{train}})$.
+\State Fit depth-10 ExtraTrees (120 trees) on $(X_{\text{train}}, y_{\text{train}})$ for impurity gain $s^{\text{tree}}$.
+\State Normalize $\tilde{s}^{\text{PLE}}, \tilde{s}^{\text{tree}} \in \Delta^{H_a}$; fuse $s = 0.35\tilde{s}^{\text{PLE}} + 0.65\tilde{s}^{\text{tree}}$.
+\State Compute uniform level $u = 1/H_a$ and contrast $\kappa = \max_{h\in\mathcal{A}} s_h / \mathrm{median}_{h\in\mathcal{A}} s_h$.
+\State Set $\tau = 0.55u$ if $\kappa > 3.5$ (sparse regime) else $0.30u$ (dense regime).
+\State $\mathcal{S} \gets \{h \in \mathcal{A} : s_h \ge \tau\}$; if $|\mathcal{S}| < m_{\min}$, take top-$m_{\min}$ by $s$.
+\State \Return Frozen indices $\mathcal{S}$ ($m' = |\mathcal{S}| \le m$) to slice raw $X_{\text{train}}[:,\mathcal{S}]$ and $X_{\text{test}}[:,\mathcal{S}]$.
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Row-Axis Acceleration: AdaTabICL \& KV-Slicing}
+\label{sec:adatabicl}
+
+\paragraph{512-Parameter Attention-Distilled Diagonal Metric.}
+Rather than an overparameterized 131K-parameter MLP adapter (which overfits small calibration sets, Section~\ref{sec:ablation}), \texttt{AdaTabICL} learns a 512-parameter diagonal feature gate $w \in \mathbb{R}^{512}$ (initialized to $\mathbf{1}$) and temperature $\tau$:
+\begin{equation}
+    \hat{r} = \frac{w \odot r}{\|w \odot r\|_2}, \qquad s_\theta(r_q, r_j) = \tau \langle \hat{r}_q, \hat{r}_j \rangle.
+\end{equation}
+On a stratified subset $\mathcal{Q}_{\text{cal}}$ ($|\mathcal{Q}_{\text{cal}}|\le 320$), a \emph{forward-only} pass through frozen $\TFicl$ with self-exclusion masks extracts exact QASSMax cross-attention mass $a_q \in \Delta^N$ averaged across all 12 layers and heads. Optimizing $\frac{1}{|\mathcal{Q}_{\text{cal}}|}\sum_q \mathrm{KL}(a_q \,\|\, \mathrm{softmax}(s_\theta(r_q, R_{\text{train}}^{\text{raw}})))$ takes $\sim$2\,s on CPU with zero Transformer backpropagation.
+
+\paragraph{Localized KV-Slicing ($\mathcal{O}(Qk)$).}
+Instead of rerunning 12 layers of $\mathcal{O}(k^2)$ self-attention on $k$ retrieved rows (\texttt{repr\_slice}), \texttt{AdaTabICL KV-Slice} precomputes global training key-value caches $(K^{(\ell)}, V^{(\ell)})$ once during \texttt{fit()}, then gathers strictly $(K^{(\ell)}_{\mathcal{I}_q}, V^{(\ell)}_{\mathcal{I}_q})$ for each query's top-$k$ indices $\mathcal{I}_q$ and executes query-only cross-attention in $\mathcal{O}(LQk)$ with native QASSMax length scaling $\log k$ (Algorithm~\ref{alg:kvslice}).
+
+\begin{algorithm}[t]
+\caption{AdaTabICL Attention-Distilled Localized KV-Slicing}
+\label{alg:kvslice}
+\small
+\begin{algorithmic}[1]
+\Require Frozen TabICLv2, $(X_{\text{train}}, y_{\text{train}})$, test queries $X_{\text{test}}$, budget $k$.
+\State \textbf{Fit (once):} Compute $R_{\text{train}}^{\text{raw}}$, $R_{\text{train}}^{\text{lbl}}$, and 12-layer global $\TFicl$ cache $\{(K^{(\ell)}, V^{(\ell)})\}_{\ell=1}^{12}$.
+\State Extract forward-only QASSMax oracle attention $a_q$ for $|\mathcal{Q}_{\text{cal}}|\le 320$ stratified training rows (excluding self).
+\State Fit 512-param diagonal gate $w$ via masked KL to $a_q$; pre-cache normalized keys $\hat{K}_{\text{ret}} = \mathrm{Norm}(w \odot R_{\text{train}}^{\text{raw}})$.
+\State \textbf{Predict:} Encode $R_{\text{test}}^{\text{raw}}$ via cached $\TFcol\!\to\!\TFrow$.
+\State Retrieve top-$k$ indices $\mathcal{I}_q = \mathrm{TopK}_k(\mathrm{Norm}(w \odot R_{\text{test}}^{\text{raw}})\,\hat{K}_{\text{ret}}^\top)$.
+\For{$\ell = 1,\dots,12$}
+    \State Gather $K^{(\ell)}_{\mathcal{I}_q}, V^{(\ell)}_{\mathcal{I}_q} \in \mathbb{R}^{Q \times H_{\text{head}} \times k \times d_h}$; run query-only QASSMax cross-attention ($\mathcal{O}(Qk)$).
+\EndFor
+\State Decode final state into class probabilities.
+\end{algorithmic}
+\end{algorithm}
+
+\begin{proposition}[Prior-Magnitude Mismatch in Frozen KV Caches]
+\label{prop:prior}
+Let a global $\TFicl$ KV cache be constructed on an imbalanced training set with minority prior $\pi_1 \ll \pi_0$. Because QASSMax cross-attention over all $N$ keys must overcome a $\pi_0/\pi_1$ denominator ratio to predict class~$1$, cached minority Value vectors $V_j^{(\ell)}$ ($y_j=1$) encode amplified class-1 logit magnitudes relative to majority keys. Slicing the cache via forced class-balancing increases the local minority fraction $\tilde{\pi}_1 \gg \pi_1$ \emph{without} re-running Stage-3 self-attention to recalibrate $V_j^{(\ell)}$, biasing softmax outputs toward class~$1$ even for distant negative queries. By contrast, \texttt{repr\_slice} reruns all 12 self-attention blocks over the $k$ selected rows, automatically recalibrating local Value magnitudes to $\tilde{\pi}_1$.
+\end{proposition}
+
+\paragraph{Adaptive Context Policies.}
+For \texttt{repr\_slice}, we combine \texttt{attn\_diagonal} with (i) \textbf{Class-Balanced Retrieval} (reserving $\alpha k$ slots equally per class, $\alpha \in [0.30, 0.35]$), (ii) vectorized \textbf{Maximal Marginal Relevance (MMR)}~\citep{carbonell1998mmr}, and (iii) \textbf{Dynamic-$k$}: running a fast Stage-A pass at $k_{\text{small}}=32$ and escalating only queries with normalized entropy $H(p_q)/\log C > \tau_H$ to $k_{\text{large}}=128$.
+
+\subsection{Architectural Augmentation: TabICL-PLR \& SwiftTabICL}
+\label{sec:plr}
+
+\paragraph{Universal Zero-Init \texttt{TabICL-PLR} (+147K params).}
+To close the smooth-scalar gap while staying column-count-agnostic, we attach three zero-initialized modules to frozen TabICLv2:
+(1) \texttt{PLRAxisAlignedBranch}: empirical-quantile PLE + learnable log-spaced periodic PLR + $\eta^2$ column saliency gates $\to$ zero-init residual $\Delta R_{\text{PLR}}\in\mathbb{R}^{512}$ added to $\TFrow$ output;
+(2) \texttt{Split-Kernel Highway}: saliency-weighted per-feature kernel $K(x_q,x_j)=\sum_{h=1}^m w_h\langle\phi(u_{q,h}),\phi(u_{j,h})\rangle$ producing zero-init residual Nadaraya-Watson logits $\Delta\ell_{\text{hw}}$; and
+(3) \texttt{MultiLayerICLPyramid} (1,024 params): fuses intermediate $\TFicl$ layers $\{4, 8, 12\}$ via zero-init per-dimension LayerScale gates~\citep{touvron2021layerscale}. At step~0, $\max|p_{\text{PLR}}-p_{\text{Full}}| = 1.19\times 10^{-7}$.
+
+\paragraph{Two-Stage Dual-Stream \texttt{TabICL-PLR}.}
+Directly training a residual head on top of TabICLv2's already-accurate logits suffers \emph{residual lazy-shortcut collapse}. We instead train a $K$-fold ensemble of \texttt{StandalonePLRCrossNet} (per-feature PLE+PLR $\to$ learnable column sparsity gate $\to$ 2 DCN-v2 cross + SwiGLU blocks) independently first, then fit a lightweight \texttt{ContextAdaptiveFusionGate} on strictly leak-free $K$-fold OOF predictions using both streams' entropies, top-2 margins, total-variation disagreement, and an 8-dim bottleneck of TabICLv2's Stage-3 hidden state $h_{\text{ICL}}$.
+
+\paragraph{Cascade Router (\texttt{SwiftTabICL}).}
+To reduce inference latency below TabICLv2 Full, \texttt{SwiftTabICL} places a fast stream (CatBoost at 0.07\,ms or PLR-CrossNet at 0.3\,ms) ahead of pruned TabICLv2, escalating only queries with normalized entropy $>0.25$ \emph{or} rare-class probability $>0.02$.
+
+%======================================================================
+\section{Complexity Analysis}
+\label{sec:bigo}
+%======================================================================
+
+Table~\ref{tab:bigo} compares exact asymptotic time complexity. Localized TabICLv2 cuts cache memory $\sim$24$\times$ but incurs $\mathcal{O}(Qk^2)$ Stage-3 self-attention per query. \texttt{DualPruned-TabICLv2} cuts the $\mathcal{O}(nm^2)$ column term quadratically in both \texttt{fit()} and \texttt{predict()}, \texttt{AdaTabICL KV-Slice} reduces Stage-3 attention to $\mathcal{O}(Qk)$, and \texttt{SwiftTabICL} scales slow-path cost by escalation fraction $\rho \ll 1$.
+
+\begin{table*}[t]
+\centering
+\caption{Exact asymptotic complexity comparison across TabICLv2 baselines and our proposed methods ($N$: train rows, $Q$: query rows, $m$: features, $m'\!\le\!m$: pruned features, $k\!\ll\!N$: local context, $\bar{k}$: mean dynamic-$k$, $\rho$: escalation rate, $K$: OOF folds, $E$: epochs). Exact retrieval adds $\mathcal{O}(QN)$, reducible to $\mathcal{O}(Q\log N)$ via ANN.}
+\label{tab:bigo}
+\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Architecture} & \textbf{\texttt{fit()} (One-Time)} & \textbf{\texttt{predict()} ($Q$ Queries)} & \textbf{Single Query ($Q=1$)} \\
+\midrule
+TabICLv2 Full (no cache) & --- & $\mathcal{O}(N^2 + QN + (N+Q)m^2)$ & $\mathcal{O}(N^2 + Nm^2)$ \\
+TabICLv2 Full (\texttt{kv\_cache="kv"}) & $\mathcal{O}(N^2 + Nm^2)$ & $\mathcal{O}(QN + Qm^2)$ & $\mathcal{O}(N + m^2)$ \\
+Localized TabICLv2 (\texttt{repr\_slice}) & $\mathcal{O}(Nm^2)$ & $\mathcal{O}(Qk^2 + Qm^2 + QN)$ & $\mathcal{O}(k^2 + m^2 + N)$ \\
+\midrule
+\textbf{AdaTabICL Repr + Dynamic-$k$} (Ours) & $\mathcal{O}(Nm^2)$ & $\mathcal{O}(Q\bar{k}^2 + Qm^2 + QN)$ & $\mathcal{O}(\bar{k}^2 + m^2 + N)$ \\
+\textbf{AdaTabICL KV-Slice} (Ours) & $\mathcal{O}(N^2 + Nm^2)$ & $\mathcal{O}(Qk + Qm^2 + QN)$ & $\mathcal{O}(k + m^2)$ (w/ ANN) \\
+\textbf{DualPruned-TabICLv2} (Ours) & $\mathcal{O}(N^2 + Nm'^2)$ & $\mathcal{O}(QN + Qm'^2)$ & $\mathcal{O}(N + m'^2)$ \\
+\textbf{TabICL-PLR Dual-Stream} (Ours) & $\mathcal{O}(K(N^2+Nm^2)+ENm)$ & $\mathcal{O}(QN + Qm^2 + Qm)$ & $\mathcal{O}(N + m^2)$ \\
+\textbf{SwiftTabICL Cascade} (Ours) & $\mathcal{O}(N^2 + Nm'^2 + Nm')$ & $\mathcal{O}(Qm' + \rho Q(k + m'^2))$ & $\mathcal{O}(m' + \rho(k + m'^2))$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+%======================================================================
+\section{Experiments}
+\label{sec:exp}
+%======================================================================
+
+\subsection{Experimental Setup}
+All experiments use frozen \texttt{tabicl==2.2.1} (\texttt{tabicl-classifier-v2-20260212.ckpt}, $n_{\text{estimators}}=2$, FP32) on an Apple M2 Pro (16\,GB unified memory, CPU). We evaluate on a 6-dataset multi-regime benchmark suite designed to stress distinct failure modes:
+\texttt{real\_digits\_10c} (UCI Digits, 10 classes, 64 features, $1347/450$ split);
+\texttt{noisy\_subspace} (nonlinear + XOR target on 6 features + 34 correlated distractors, $2500/500$);
+\texttt{imbalanced\_fraud} (3\% positive multimodal fraud, 24 features, $3000/600$);
+\texttt{clustered\_redundant} (Zipf-clustered near-duplicate training rows, 18 features, $2500/500$);
+\texttt{mixed\_difficulty} (75\% easy linear + 25\% hard XOR boundary, 20 features, $2500/500$); and
+\texttt{multiclass\_longtail} (6 classes, 42\%$\to$4\% imbalance, 25 features, $2500/500$).
+Baselines include \textbf{TabICLv2 Full}, \textbf{Localized TabICLv2}, \textbf{CatBoost} (600 trees), \textbf{XGBoost} (500 trees), \textbf{LightGBM} (500 trees), and a scaled \textbf{MLP} (256-128), all with default hyperparameters.
+
+\subsection{Main Results: Accuracy vs.\ Compute Pareto Front}
+
+Table~\ref{tab:master} and Figure~\ref{fig:pareto} present our 6-dataset leaderboard. \textbf{DualPruned-TabICLv2} strictly Pareto-dominates \textbf{TabICLv2 Full} across all five evaluation axes: +0.0042 mean ROC-AUC (0.9430 vs.\ 0.9388), $-0.0074$ Log-Loss (0.2178 vs.\ 0.2252), +0.0056 Macro-F1 (0.8808 vs.\ 0.8752), \textbf{1.28$\times$ faster} \texttt{fit()} (1.47 vs.\ 1.88\,s, including $\sim$100\,ms pruning), and \textbf{1.41$\times$ faster} batch \texttt{predict()} (238 vs.\ 336\,ms). On \texttt{noisy\_subspace}, pruning $40\!\to\!6$ columns slashes $\TFrow$ compute 44$\times$ while raising ROC-AUC by \textbf{+0.0277} ($0.9034\!\to\!0.9311$) and Macro-F1 by \textbf{+0.0403}. On \texttt{imbalanced\_fraud} ($24\!\to\!14$ columns), ROC-AUC rises by \textbf{+0.0118} ($0.9556\!\to\!0.9674$). \textbf{TabICL-PLR (Dual-Stream)} ranks \#2 overall (0.9394 AUC, 0.2243 Log-Loss), also surpassing TabICLv2 Full.
+
+\begin{table*}[t]
+\centering
+\caption{Unified 6-dataset SOTA leaderboard (Apple M2 Pro CPU, default hyperparameters). \textbf{DualPruned-TabICLv2} strictly Pareto-dominates TabICLv2 Full across ROC-AUC, Log-Loss, Macro-F1, \texttt{fit()}, and \texttt{predict()} time simultaneously.}
+\label{tab:master}
+\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Model} & \textbf{Mean AUC} & \textbf{Mean LL} & \textbf{Mean F1} & \textbf{Mean \texttt{fit()}} & \textbf{Mean \texttt{predict()}} & \textbf{Predict Speedup} \\
+\midrule
+\textbf{DualPruned-TabICLv2 (Ours)} & \textbf{0.9430} & \textbf{0.2178} & \textbf{0.8808} & \textbf{1.47\,s} & 238\,ms & 1.41$\times$ \\
+\textbf{TabICL-PLR Dual-Stream (Ours)} & 0.9394 & 0.2243 & 0.8719 & 25.0\,s & 340\,ms & 0.99$\times$ \\
+TabICLv2 Full (KV-Cache, SOTA TFM) & 0.9388 & 0.2252 & 0.8752 & 1.88\,s & 336\,ms & 1.00$\times$ \\
+\textbf{SwiftTabICL (CB$\to$PrunedKV, Ours)} & 0.9250 & 0.2345 & 0.8720 & 4.48\,s & \textbf{213\,ms} & \textbf{2.50$\times$} \\
+\textbf{AdaTabICL Repr (\texttt{attn\_diag}, $k=128$)} & 0.9222 & 0.2749 & 0.8402 & 4.00\,s & 9.1\,s & 0.04$\times$ \\
+CatBoost (default, 600 trees) & 0.9204 & 0.3014 & 0.8025 & 1.06\,s & 0.7\,ms & --- \\
+Localized TabICLv2 ($k=128$, Baseline) & 0.9201 & 0.2764 & 0.8483 & 1.50\,s & 9.0\,s & 0.04$\times$ \\
+XGBoost (default, 500 trees) & 0.9170 & 0.3324 & 0.7863 & 1.45\,s & 1.6\,ms & --- \\
+\textbf{AdaTabICL KV-Slice (\texttt{attn\_diag}, $k=128$)} & 0.9138 & 0.3845 & 0.7978 & 4.00\,s & 890\,ms & (1.34$\times$ @ $Q\!=\!1$) \\
+LightGBM (default, 500 trees) & 0.9077 & 0.4395 & 0.7786 & 5.66\,s & 7.2\,ms & --- \\
+MLP (scaled) & 0.8892 & 0.3310 & 0.7611 & 0.18\,s & 0.4\,ms & --- \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.98\textwidth]{figures/fig1_pareto_front.pdf}
+    \caption{(a) Accuracy--latency Pareto front across 6 datasets: \texttt{DualPruned-TabICLv2} lies strictly inside the dominance quadrant over \texttt{TabICLv2 Full}. (b) Per-dataset ROC-AUC comparing \texttt{TabICLv2 Full}, \texttt{DualPruned-TabICLv2}, and \texttt{CatBoost}.}
+    \label{fig:pareto}
+\end{figure*}
+
+\subsection{Single-Query Latency and Mechanistic Retrieval Findings}
+
+\paragraph{Single-Query Serving ($N\!=\!5000$).}
+Figure~\ref{fig:latency} shows that at $N\!=\!5000$, Localized TabICLv2's $\mathcal{O}(k^2)$ representation slicing (31.5--58.8\,ms P50) is slower than Full KV-Cache (21.5\,ms). \textbf{AdaTabICL KV-Slice} ($\mathcal{O}(k)$) runs in \textbf{14.9--16.1\,ms P50}---\textbf{3.64$\times$ faster} than Localized TabICLv2 and \textbf{1.34$\times$ faster} than Full KV-Cache. Adding column pruning + CatBoost routing (\texttt{SwiftTabICL-KVSlice}) cuts end-to-end latency on $d=40$ from 28.7\,ms to \textbf{15.7\,ms (1.83$\times$ faster)}.
+
+\paragraph{Prior-Magnitude Mismatch \& Dynamic-$k$.}
+Figure~\ref{fig:imbal} empirically confirms Proposition~\ref{prop:prior} on \texttt{imbalanced\_fraud} (3\% positive). Prior-preserving \texttt{attn\_diagonal} in \texttt{kv\_slice} ($k\!=\!128$) reaches \textbf{0.9497 AUC} (\textbf{99.4\%} of Full TabICLv2 using 4.3\% of rows, +0.0443 over static cosine), while forced class-balancing collapses to 0.219 AUC. In \texttt{repr\_slice}, pairing \texttt{attn\_diagonal + bal} with \textbf{Dynamic-$k$ ($32\!\to\!128$)} reaches \textbf{0.9292 AUC (+0.0198)}, \textbf{0.0792 Log-Loss ($-0.0356$)}, and \textbf{0.8611 F1 (+0.0343)} at \textbf{1.62$\times$ speedup} over fixed \texttt{repr\_static(128)}.
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.98\textwidth]{figures/fig2_single_query_latency.pdf}
+    \caption{(a) Stage-3 single-query latency ($N\!=\!5000, E\!=\!2$): \texttt{AdaTabICL KV-Slice} ($\mathcal{O}(k)$) is 3.6$\times$ faster than Localized TabICLv2 ($\mathcal{O}(k^2)$) and 1.34$\times$ faster than Full KV-Cache. (b) End-to-end single-query latency ($N\!=\!5000, d\!=\!40$).}
+    \label{fig:latency}
+\end{figure*}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.98\textwidth]{figures/fig3_imbalanced_mechanistic.pdf}
+    \caption{Empirical verification of Proposition~\ref{prop:prior} on \texttt{imbalanced\_fraud} (3\% positive): forced class-balancing helps \texttt{repr\_slice} yet causes severe prior-magnitude inversion in frozen global \texttt{kv\_slice}, whereas prior-preserving \texttt{attn\_diagonal} achieves 99.4\% of Full AUC using 4.3\% of rows.}
+    \label{fig:imbal}
+\end{figure*}
+
+\subsection{Ablation Studies and Zero-Shot Meta-Training PoC}
+\label{sec:ablation}
+
+\paragraph{Column Pruning Strategy Ablation.}
+Table~\ref{tab:ablation} compares three column-pruning mechanisms on the exact same 6 datasets. Native unsupervised $\TFrow$ CLS-attention (\texttt{SelfPruning}) improves \texttt{mixed\_difficulty} (+0.0018 AUC) and \texttt{imbalanced\_fraud} (+0.0020 AUC) but collapses on correlated noise blocks in \texttt{noisy\_subspace} ($0.9034\!\to\!0.6279$) due to attention-sink capture~\citep{xiao2024attentionsinks}. Shadow-permutation Boruta~\citep{kursa2010boruta} with greedy XGBoost (\texttt{ShadowPruned}) avoids the distractor sink but misses one symmetric XOR column on \texttt{noisy\_subspace} ($0.8367$). Combining 1D nonlinear $\mathrm{PLE}\text{-}\eta^2$ with ExtraTrees interaction gain (\texttt{DualPruned}) resolves both failure modes, achieving 0.9430 mean AUC.
+
+\begin{table}[t]
+\centering
+\caption{Ablation of column pruning mechanisms across all 6 datasets (mean metrics and kept columns $m'$ out of mean $m=31.8$).}
+\label{tab:ablation}
+\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Pruning Variant} & \textbf{AUC} & \textbf{LL} & \textbf{F1} & \textbf{$m'$} & \textbf{Pred} \\
+\midrule
+None (TabICLv2 Full) & 0.9388 & 0.2252 & 0.8752 & 31.8 & 336\,ms \\
+Native $\TFrow$ CLS-Attn & 0.8937 & 0.2697 & 0.8016 & 25.7 & 260\,ms \\
+Shadow Boruta (XGB+PLE) & 0.9254 & 0.2456 & 0.8631 & 20.8 & 243\,ms \\
+\textbf{Dual-Saliency (Ours)} & \textbf{0.9430} & \textbf{0.2178} & \textbf{0.8808} & \textbf{17.2} & \textbf{238\,ms} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Metric Adapter Capacity Ablation.}
+On \texttt{noisy\_subspace} ($N\!=\!1200, k\!=\!64$), distilling a 131K-parameter asymmetric MLP adapter overfits calibration rows, whereas our 512-parameter diagonal gate across all 12 layers outperforms both the MLP and early-layer-only distillation (+0.0361 AUC in \texttt{kv\_slice}, +0.0042 in \texttt{repr\_slice}).
+
+\paragraph{Universal Zero-Shot \texttt{TabICL-PLR} Meta-Training PoC.}
+Running 150 CPU meta-training steps (73\,s) of our universal zero-initialized \texttt{TabICL-PLR} (+147K params) on fresh synthetic SCM tables from \texttt{tabicl.prior} ($N\!\le\!256$, $m\!\le\!36$, $C\!\le\!10$) beat frozen TabICLv2 Full across \textbf{15/15 consecutive out-of-sample 10-step windows} (Figure~\ref{fig:meta}), lowering mean unseen-dataset CE from \textbf{1.0119 to 0.9587 ($-0.0533$, $-5.3\%$ relative)}. Evaluating this short $N\!\le\!256$ CPU checkpoint zero-shot on our $N\!=\!2500$ benchmarks yielded 0.9315 vs.\ 0.9388 AUC due to the 10$\times$ sequence-length shift, motivating multi-scale GPU continued meta-pretraining ($N\in[256, 2048]$).
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{figures/fig4_meta_plr_curve.pdf}
+    \caption{150-step CPU meta-training PoC of universal zero-init \texttt{TabICL-PLR} (+147K params) on fresh synthetic SCM tables from \texttt{tabicl.prior}: consistent out-of-sample CE reduction in 15/15 windows (mean $\Delta\text{CE}=-0.0533$).}
+    \label{fig:meta}
+\end{figure}
+
+%======================================================================
+\section{Limitations, Reproducibility, and Future Work}
+\label{sec:limitations}
+%======================================================================
+
+\paragraph{Limitations.}
+Our current evaluation spans one real UCI benchmark and five controlled multi-regime stress tests run on CPU ($n_{\text{estimators}}=2$). Validating \texttt{DualPruned-TabICLv2} and \texttt{AdaTabICL KV-Slice} across the full TabArena/OpenML suite ($N=10\text{k}\text{--}500\text{k}$) on NVIDIA GPUs, scaling universal \texttt{TabICL-PLR} meta-pretraining to 3,000--10,000 multi-scale GPU steps, and adding Bayes log-prior logit correction $\ell'_c = \ell_c + \log(\pi_c/\tilde{\pi}_{q,c})$ for imbalanced \texttt{kv\_slice} remain immediate next steps.
+
+\paragraph{Reproducibility.}
+All source code, unit tests verifying $1.19\times 10^{-7}$ equivalence to official \texttt{tabicl==2.2.1}, benchmark scripts, CSV/JSON logs, and figure generation scripts are self-contained under \texttt{tabiclv2-efficiency/} with fixed seeds.
+
+%======================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+%======================================================================
+
+Auditing TabICLv2 reveals bottlenecks along \emph{both} table axes: a 4.6\%-capacity $\TFcol\!\to\!\TFrow$ column bottleneck ($\mathcal{O}(nm^2)$) and $\mathcal{O}(Qk^2)$ localization overhead on rows. \textbf{DualPruned-TabICLv2} resolves the column axis to strictly Pareto-dominate TabICLv2 Full across ROC-AUC, Log-Loss, Macro-F1, \texttt{fit()}, and \texttt{predict()}. \textbf{AdaTabICL} resolves the row axis via a 512-parameter attention-distilled metric, $\mathcal{O}(Qk)$ Localized KV-Slicing (3.64$\times$ faster than Localized TabICLv2), and Dynamic-$k$ cascades while identifying the prior-magnitude mismatch law of frozen KV caches. Finally, \textbf{TabICL-PLR} demonstrates that zero-initialized periodic and piecewise-linear numerical geometry pushes predictive accuracy beyond TabICLv2 Full in both dual-stream and synthetic meta-training regimes.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+%======================================================================
+\appendix
+\onecolumn
+\section{Full Per-Dataset Benchmark Results}
+\label{app:per_dataset}
+%======================================================================
+
+\begin{table}[h]
+\centering
+\caption{Complete per-dataset comparison of \textbf{TabICLv2 Full}, \textbf{DualPruned-TabICLv2}, and \textbf{TabICL-PLR (Dual-Stream)} across all 6 benchmarks.}
+\label{tab:app_full}
+\small
+\begin{tabular}{@{}lccccccccc@{}}
+\toprule
+\multirow{2}{*}{\textbf{Dataset}} & \multirow{2}{*}{$m'/m$} & \multicolumn{2}{c}{\textbf{TabICLv2 Full}} & \multicolumn{3}{c}{\textbf{DualPruned-TabICLv2 (Ours)}} & \multicolumn{2}{c}{\textbf{TabICL-PLR (Ours)}} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-7}\cmidrule(lr){8-9}
+ & & AUC & Log-Loss & AUC & Log-Loss & Pred Speedup & AUC & Log-Loss \\
+\midrule
+\texttt{noisy\_subspace} & 6/40 & 0.9034 & 0.3906 & \textbf{0.9311} & \textbf{0.3287} & \textbf{1.58$\times$} & 0.9026 & 0.3907 \\
+\texttt{imbalanced\_fraud} & 14/24 & 0.9556 & 0.0527 & \textbf{0.9674} & \textbf{0.0487} & \textbf{1.09$\times$} & 0.9599 & 0.0488 \\
+\texttt{multiclass\_longtail} & 17/25 & 0.9928 & 0.1759 & \textbf{0.9946} & \textbf{0.1669} & \textbf{1.10$\times$} & 0.9926 & 0.1751 \\
+\texttt{real\_digits\_10c} & 46/64 & \textbf{0.9999} & \textbf{0.0261} & \textbf{0.9999} & 0.0313 & \textbf{1.23$\times$} & \textbf{0.9999} & 0.0288 \\
+\texttt{mixed\_difficulty} & 6/20 & \textbf{0.9765} & 0.1827 & 0.9677 & 0.2004 & \textbf{1.27$\times$} & \textbf{0.9765} & \textbf{0.1808} \\
+\texttt{clustered\_redundant} & 14/18 & 0.8044 & 0.5231 & 0.7974 & 0.5307 & \textbf{2.17$\times$} & \textbf{0.8048} & \textbf{0.5215} \\
+\midrule
+\textbf{Mean (6 Datasets)} & \textbf{17.2/31.8} & 0.9388 & 0.2252 & \textbf{0.9430} & \textbf{0.2178} & \textbf{1.41$\times$} & 0.9394 & 0.2243 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Implementation \& Hyperparameter Details}
+\label{app:hparams}
+\begin{itemize}
+    \item \textbf{Backbone:} \texttt{tabicl==2.2.1}, \texttt{tabicl-classifier-v2-20260212.ckpt}, $n_{\text{estimators}}=2$, \texttt{softmax\_temperature}=0.9, \texttt{average\_logits}=True, \texttt{use\_amp}=False.
+    \item \textbf{DualPruned-TabICLv2:} $B=12$ quantile knots on $[0.02, 0.98]$, 8 log-spaced Fourier frequencies on $[0.2, 4.0]$, ExtraTrees (\texttt{n\_estimators}=120, \texttt{max\_depth}=10, \texttt{min\_samples\_leaf}=4), weights $(0.35, 0.65)$, contrast threshold $\kappa=3.5$, floor $m_{\min}=6$.
+    \item \textbf{AdaTabICL:} $|\mathcal{Q}_{\text{cal}}|\le 320$ stratified calibration queries, 512-dim diagonal gate trained 120 steps with AdamW ($\text{lr}=0.05$, $\text{wd}=0.05$), Dynamic-$k$ entropy threshold $\tau_H=0.35$.
+    \item \textbf{TabICL-PLR Dual-Stream:} 5-fold StratifiedKFold OOF, \texttt{StandalonePLRCrossNet} ($B=16$, $F=24$, $d_{\text{feat}}=16$, $d_{\text{hidden}}=256$, 2 CrossInteractionBlocks, dropout 0.25, AdamW $\text{lr}=2.5\times 10^{-3}$, 100 max epochs, patience 18); \texttt{ContextAdaptiveFusionGate} trained 120 steps with strict TabICLv2 Full non-regression fallback.
+\end{itemize}
+
+\end{document}

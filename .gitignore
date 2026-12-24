@@ -1,0 +1,20 @@
+# Python & environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# OS & training artifacts
+.DS_Store
+catboost_info/
+
+# Local upload / social drafts (keep paper source, PDF, scripts & figures)
+paper/linkedin_post*.txt
+paper/zenodo_description.*
+paper/overleaf_bundle.zip
+paper/arxiv_submission.tar.gz
+paper/main.html
